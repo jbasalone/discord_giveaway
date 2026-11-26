@@ -82,4 +82,34 @@ describe('miniboss channel access', () => {
         await revokeAccess(store, 'mb', ch, 'u9');
         expect(ch.overrides.get('u9')).toEqual(HOST_ACCESS);
     });
+
+    it('keeps a row whose access could not be put back, and tries again next start-up', async () => {
+        const store = memoryStore(), ch = fakeChannel();
+        await grantAccess(store, 'mb', ch, 'u1');
+        const broken = { ...ch, clear: async () => { throw new Error('Missing Permissions'); } };
+        await expect(revokeAccess(store, 'mb', broken, 'u1')).rejects.toThrow();
+        expect(store.rows.has('mb:u1')).toBe(true);
+        await restoreAll(store, async () => null);      // channel unreachable: kept
+        expect(store.rows.has('mb:u1')).toBe(true);
+        await restoreAll(store, async () => broken);    // restore fails: kept
+        expect(store.rows.has('mb:u1')).toBe(true);
+        await restoreAll(store, async () => ch);        // works: gone
+        expect(store.rows.has('mb:u1')).toBe(false);
+        expect(ch.overrides.has('u1')).toBe(false);
+    });
+
+    it('holds new grants until the start-up restore is done', async () => {
+        const store = memoryStore(), ch = fakeChannel();
+        await store.put({ channelId: 'mb', userId: 'u1', prev: null, holds: 1 }); // left by a crash
+        ch.overrides.set('u1', { ViewChannel: true, SendMessages: true });
+        let open!: () => void;
+        const gate = new Promise<void>(res => { open = res; });
+        const restoring = restoreAll(store, async () => { await gate; return ch; });
+        const granting = grantAccess(store, 'mb', ch, 'u1'); // a giveaway starts meanwhile
+        open();
+        await Promise.all([restoring, granting]);
+        // The restore ran first, so the new grant stands, with the real (empty) prior state.
+        expect(ch.overrides.get('u1')).toEqual({ ViewChannel: true, SendMessages: true });
+        expect(store.rows.get('mb:u1')).toEqual({ channelId: 'mb', userId: 'u1', prev: null, holds: 1 });
+    });
 });

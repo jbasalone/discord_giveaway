@@ -42,7 +42,12 @@ function serial<T>(key: string, work: () => Promise<T>): Promise<T> {
     return run;
 }
 
-export function grantAccess(store: GrantStore, channelId: string, channel: ChannelAccess, userId: string) {
+// Start-up restore must finish before any giveaway grants or revokes, or a fresh grant
+// could be undone by the restore of an older row for the same player.
+let restored: Promise<void> = Promise.resolve();
+
+export async function grantAccess(store: GrantStore, channelId: string, channel: ChannelAccess, userId: string) {
+    await restored;
     return serial(`${channelId}:${userId}`, async () => {
         const rec = await store.get(channelId, userId);
         if (rec) await store.put({ ...rec, holds: rec.holds + 1 });
@@ -51,23 +56,37 @@ export function grantAccess(store: GrantStore, channelId: string, channel: Chann
     });
 }
 
-export function revokeAccess(store: GrantStore, channelId: string, channel: ChannelAccess, userId: string) {
+export async function revokeAccess(store: GrantStore, channelId: string, channel: ChannelAccess, userId: string) {
+    await restored;
     return serial(`${channelId}:${userId}`, async () => {
         const rec = await store.get(channelId, userId);
         if (!rec) return;
         if (rec.holds > 1) return store.put({ ...rec, holds: rec.holds - 1 });
+        // Fails closed: the row goes only once the access is really put back, so a failed
+        // restore is retried on the next start-up instead of being forgotten.
         await putBack(channel, rec);
         await store.remove(channelId, userId);
     });
 }
 
 /** Start-up: no giveaway survives a restart, so every saved grant goes back. */
-export async function restoreAll(store: GrantStore, channelFor: (channelId: string) => Promise<ChannelAccess | null>) {
-    for (const rec of await store.all()) {
-        const channel = await channelFor(rec.channelId);
-        if (channel) await putBack(channel, rec).catch(console.warn);
-        await store.remove(rec.channelId, rec.userId);
-    }
+export function restoreAll(store: GrantStore, channelFor: (channelId: string) => Promise<ChannelAccess | null>) {
+    const work = (async () => {
+        for (const rec of await store.all()) {
+            // A channel that can't be reached, or a restore that fails, keeps its row for
+            // the next start-up.
+            const channel = await channelFor(rec.channelId).catch(() => null);
+            if (!channel) continue;
+            try {
+                await putBack(channel, rec);
+                await store.remove(rec.channelId, rec.userId);
+            } catch (err) {
+                console.warn('Miniboss access restore failed, kept for next start-up:', rec.channelId, rec.userId, err);
+            }
+        }
+    })();
+    restored = work.catch(() => undefined);
+    return work;
 }
 
 async function putBack(channel: ChannelAccess, rec: GrantRecord) {
