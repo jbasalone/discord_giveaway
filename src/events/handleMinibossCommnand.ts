@@ -6,14 +6,29 @@ import {
     ActionRowBuilder,
     ButtonBuilder,
     ButtonStyle,
-    Interaction
+    Interaction,
+    PermissionsBitField
 } from 'discord.js';
 import { Giveaway } from '../models/Giveaway';
 import { GuildSettings } from '../models/GuildSettings';
-import { rerollWinnersByMessageId } from '../utils/rerollUtils';
 import { incrementStat } from '../utils/userStats';
+import { ownsButton, fightHost, nameMatches, markLatest, isLatest, isFightResult } from './minibossScope';
 
 const restrictedUsers = new Map<string, Set<string>>();
+
+type AccessState = { ViewChannel: boolean | null; SendMessages: boolean | null };
+
+// Per-user override on the miniboss channel as it was before any giveaway granted access,
+// plus how many running giveaways currently hold a grant for that user.
+const originalAccess = new Map<string, { prev: AccessState | null; holds: number }>();
+
+function readAccess(channel: TextChannel, userId: string): AccessState | null {
+    const ow = channel.permissionOverwrites.cache.get(userId);
+    if (!ow) return null;
+    const state = (flag: 'ViewChannel' | 'SendMessages') =>
+        ow.allow.has(flag) ? true : ow.deny.has(flag) ? false : null;
+    return { ViewChannel: state('ViewChannel'), SendMessages: state('SendMessages') };
+}
 
 export async function handleMinibossCommand(
     client: Client,
@@ -40,15 +55,52 @@ export async function handleMinibossCommand(
 
     const guaranteedWinners: string[] = JSON.parse(giveaway.get("guaranteedWinners") ?? "[]");
     const nonHost = participants.filter(p => p !== hostId);
-    const finalWinners = [...new Set([...guaranteedWinners, ...nonHost])];
+    let finalWinners = [...new Set([...guaranteedWinners, ...nonHost])];
 
+    // Users this giveaway granted access to, so cleanup only runs once per user.
+    const granted = new Set<string>();
+
+    // Revoking restores whatever override the user had before instead of writing a deny,
+    // so people who normally see the channel (e.g. other MB hosts) keep their access.
     const updateChannelAccess = async (users: string[], grant: boolean) => {
         for (const id of users) {
-            await minibossChannel.permissionOverwrites.edit(id, {
-                ViewChannel: grant,
-                SendMessages: grant
-            }).catch(console.warn);
+            if (grant) {
+                if (granted.has(id)) continue;
+                granted.add(id);
+                const entry = originalAccess.get(id);
+                if (entry) entry.holds++;
+                else originalAccess.set(id, { prev: readAccess(minibossChannel, id), holds: 1 });
+                await minibossChannel.permissionOverwrites.edit(id, {
+                    ViewChannel: true,
+                    SendMessages: true
+                }).catch(console.warn);
+                continue;
+            }
+
+            if (!granted.delete(id)) continue;
+            const entry = originalAccess.get(id);
+            if (entry && --entry.holds > 0) continue; // still in another running miniboss GA
+            originalAccess.delete(id);
+
+            if (entry?.prev) {
+                await minibossChannel.permissionOverwrites.edit(id, entry.prev).catch(console.warn);
+            } else {
+                await minibossChannel.permissionOverwrites.delete(id).catch(console.warn);
+            }
         }
+    };
+
+    const resolveWinnerIds = async (names: string[]) => {
+        const wanted = new Set(names.map(n => n.toLowerCase()));
+        const ids: string[] = [];
+        for (const id of finalWinners) {
+            if (id === hostId) continue;
+            const member = await guild.members.fetch(id).catch(() => null);
+            if (!member) continue;
+            const aliases = [member.user.username, member.user.globalName, member.displayName, member.nickname];
+            if (aliases.some(a => a && wanted.has(a.toLowerCase()))) ids.push(id);
+        }
+        return ids;
     };
 
     const sendCommandButtons = async () => {
@@ -75,18 +127,36 @@ export async function handleMinibossCommand(
     await updateChannelAccess(finalWinners, true);
     for (const id of finalWinners) await incrementStat(id, guild.id, 'won');
 
-    const botCmd = await sendCommandButtons();
+    let botCmd = await sendCommandButtons();
 
-    const buttonCollector = minibossChannel.createMessageComponentCollector({ time: 20 * 60 * 1000 });
+    markLatest(minibossChannel.id, giveawayId);
+
+    // Only this giveaway's buttons; see minibossScope.ts.
+    const buttonCollector = minibossChannel.createMessageComponentCollector({
+        time: 20 * 60 * 1000,
+        filter: (i) => i.isButton() && ownsButton(i.customId, giveawayId as string),
+    });
+
+    // Only this giveaway's host's fight ends it. If the host can't be looked up, fall back
+    // to the old behaviour rather than never ending.
+    const hostMember = await guild.members.fetch(String(hostId)).catch(() => null);
+    const hostAliases = [hostMember?.user.username, hostMember?.user.globalName, hostMember?.displayName, hostMember?.nickname];
+    const isHostsFight = (msg: Message) => {
+        const name = fightHost(msg.embeds?.[0]?.author?.name);
+        return !name || !hostMember || nameMatches(name, hostAliases);
+    };
+
     const restrictionCollector = minibossChannel.createMessageCollector({ time: 20 * 60 * 1000 });
 
     restrictionCollector.on("collect", async (msg: Message) => {
         const isFromBot = msg.author.id === "555955826880413696";
         const isCooldown = msg.embeds?.[0]?.title?.toLowerCase().includes("fight with a boss recently");
         const isOverCap = msg.content.toLowerCase().includes("too many coins");
-        const isCancelled = msg.content.toLowerCase().includes("epic rpg miniboss event cancelled");
+        // The cancel line names nobody, so it belongs to the newest giveaway in the channel.
+        const isCancelled = msg.content.toLowerCase().includes("epic rpg miniboss event cancelled") &&
+            isLatest(minibossChannel.id, giveawayId as string);
         const isEnded = msg.content.includes("Miniboss Giveaway Ended!") ||
-            msg.embeds?.[0]?.title?.includes("HAS BEEN DEFEATED!");
+            (isFightResult(msg.embeds?.[0]?.title) && isHostsFight(msg));
 
         if (isCancelled) {
             const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -125,6 +195,8 @@ export async function handleMinibossCommand(
             if (overCapMatch) restrictedUser = overCapMatch[1];
 
             if (!restrictedUser) return;
+            // A cooldown or coin cap only stalls this giveaway when it's one of its winners.
+            if ((await resolveWinnerIds([restrictedUser])).length === 0) return;
 
             if (!restrictedUsers.has(giveawayId)) restrictedUsers.set(giveawayId, new Set());
             restrictedUsers.get(giveawayId)!.add(restrictedUser);
@@ -147,11 +219,18 @@ export async function handleMinibossCommand(
         await i.deferUpdate();
         const id = i.customId;
 
-        if (id.startsWith("desktop-command-") || id.startsWith("mobile-command-")) {
+        if (id === `desktop-command-${giveawayId}` || id === `mobile-command-${giveawayId}`) {
             if (i.user.id !== hostId) {
                 return i.followUp({ content: "⛔ Only the host can use these.", ephemeral: true });
             }
             return i.followUp({ content: id.startsWith("desktop") ? `\`\`\`${botCmd}\`\`\`` : botCmd, ephemeral: true });
+        }
+
+        const hostOnly = [`reroll-${giveawayId}`, `give-1m-${giveawayId}`, `end-ga-${giveawayId}`];
+        // Staff = Manage Messages, same as resetMiniboss.
+        const isStaff = i.memberPermissions?.has(PermissionsBitField.Flags.ManageMessages) ?? false;
+        if (hostOnly.includes(id) && i.user.id !== hostId && !isStaff) {
+            return i.followUp({ content: "⛔ Only the host or staff can use these.", ephemeral: true });
         }
 
         if (id === `end-ga-${giveawayId}`) {
@@ -182,32 +261,30 @@ export async function handleMinibossCommand(
             }, 60000);
         }
 
+        // Every participant is already a winner, so there's nobody to reroll in:
+        // drop the stalling players and re-issue the command for everyone left.
         if (id === `reroll-${giveawayId}`) {
             const restrictedSet = restrictedUsers.get(giveawayId);
             if (!restrictedSet || restrictedSet.size === 0) return;
-            const restrictedArray = Array.from(restrictedSet).filter(u => u !== hostId);
 
-            if (restrictedArray.length === 0) return minibossChannel.send("⚠️ Cannot reroll host.");
-
-            const remaining = finalWinners.filter(id => !restrictedArray.includes(id));
-            if (remaining.length < 9) return minibossChannel.send("❌ Not enough remaining participants.");
-
-            const newWinners = await rerollWinnersByMessageId(client, giveaway.get("messageId"));
-            if (!newWinners.length) return minibossChannel.send("⚠️ Reroll failed. No eligible participants.");
-
-            await minibossChannel.send(`🔄 **New Rerolled Winners:** ${newWinners.map(id => `<@${id}>`).join(", ")}`);
-
-            for (const uid of restrictedArray) {
-                await minibossChannel.permissionOverwrites.edit(uid, {
-                    ViewChannel: false,
-                    SendMessages: false
-                }).catch(() => {});
-                await incrementStat(uid, guild.id, 'rerolled');
+            // restrictedUsers holds names scraped from the EPIC RPG message; map them back to winner IDs.
+            const restrictedIds = await resolveWinnerIds(Array.from(restrictedSet));
+            if (restrictedIds.length === 0) {
+                return minibossChannel.send(`⚠️ Couldn't match **${Array.from(restrictedSet).join(", ")}** to a winner. Remove them manually or end the giveaway.`);
             }
 
+            finalWinners = finalWinners.filter(uid => !restrictedIds.includes(uid));
+            await updateChannelAccess(restrictedIds, false);
+            for (const uid of restrictedIds) {
+                await incrementStat(uid, guild.id, 'rerolled');
+            }
             restrictedUsers.delete(giveawayId);
-            await sendCommandButtons();
-            await Giveaway.destroy({ where: { id: giveawayId } });
+
+            await minibossChannel.send(
+                `🔄 **Removed:** ${restrictedIds.map(uid => `<@${uid}>`).join(", ")}\n` +
+                `🏆 **Remaining (${finalWinners.length}):** ${finalWinners.map(uid => `<@${uid}>`).join(", ") || "none"}`
+            );
+            botCmd = await sendCommandButtons();
         }
     });
 }
