@@ -12,23 +12,33 @@ import {
 import { Giveaway } from '../models/Giveaway';
 import { GuildSettings } from '../models/GuildSettings';
 import { incrementStat } from '../utils/userStats';
-import { ownsButton, fightHost, nameMatches, markLatest, isLatest, isFightResult } from './minibossScope';
+import { ownsButton, fightHost, markLatest, isLatest, isFightResult } from './minibossScope';
+import { grantAccess, revokeAccess, ChannelAccess } from '../utils/minibossAccess';
+import { grantStore } from '../models/MinibossGrant';
+
+// The miniboss channel's per-user overrides, as minibossAccess.ts sees them.
+export function channelAccess(channel: TextChannel): ChannelAccess {
+    return {
+        read(userId) {
+            const ow = channel.permissionOverwrites.cache.get(userId);
+            if (!ow) return null;
+            const state = (flag: 'ViewChannel' | 'SendMessages') =>
+                ow.allow.has(flag) ? true : ow.deny.has(flag) ? false : null;
+            return { ViewChannel: state('ViewChannel'), SendMessages: state('SendMessages') };
+        },
+        async allow(userId) {
+            await channel.permissionOverwrites.edit(userId, { ViewChannel: true, SendMessages: true });
+        },
+        async restore(userId, prev) {
+            await channel.permissionOverwrites.edit(userId, prev);
+        },
+        async clear(userId) {
+            await channel.permissionOverwrites.delete(userId);
+        },
+    };
+}
 
 const restrictedUsers = new Map<string, Set<string>>();
-
-type AccessState = { ViewChannel: boolean | null; SendMessages: boolean | null };
-
-// Per-user override on the miniboss channel as it was before any giveaway granted access,
-// plus how many running giveaways currently hold a grant for that user.
-const originalAccess = new Map<string, { prev: AccessState | null; holds: number }>();
-
-function readAccess(channel: TextChannel, userId: string): AccessState | null {
-    const ow = channel.permissionOverwrites.cache.get(userId);
-    if (!ow) return null;
-    const state = (flag: 'ViewChannel' | 'SendMessages') =>
-        ow.allow.has(flag) ? true : ow.deny.has(flag) ? false : null;
-    return { ViewChannel: state('ViewChannel'), SendMessages: state('SendMessages') };
-}
 
 export async function handleMinibossCommand(
     client: Client,
@@ -62,31 +72,18 @@ export async function handleMinibossCommand(
 
     // Revoking restores whatever override the user had before instead of writing a deny,
     // so people who normally see the channel (e.g. other MB hosts) keep their access.
+    // The saved state lives in the database; see utils/minibossAccess.ts.
+    const access = channelAccess(minibossChannel);
     const updateChannelAccess = async (users: string[], grant: boolean) => {
         for (const id of users) {
             if (grant) {
                 if (granted.has(id)) continue;
                 granted.add(id);
-                const entry = originalAccess.get(id);
-                if (entry) entry.holds++;
-                else originalAccess.set(id, { prev: readAccess(minibossChannel, id), holds: 1 });
-                await minibossChannel.permissionOverwrites.edit(id, {
-                    ViewChannel: true,
-                    SendMessages: true
-                }).catch(console.warn);
+                await grantAccess(grantStore, minibossChannel.id, access, id).catch(console.warn);
                 continue;
             }
-
             if (!granted.delete(id)) continue;
-            const entry = originalAccess.get(id);
-            if (entry && --entry.holds > 0) continue; // still in another running miniboss GA
-            originalAccess.delete(id);
-
-            if (entry?.prev) {
-                await minibossChannel.permissionOverwrites.edit(id, entry.prev).catch(console.warn);
-            } else {
-                await minibossChannel.permissionOverwrites.delete(id).catch(console.warn);
-            }
+            await revokeAccess(grantStore, minibossChannel.id, access, id).catch(console.warn);
         }
     };
 
@@ -97,8 +94,9 @@ export async function handleMinibossCommand(
             if (id === hostId) continue;
             const member = await guild.members.fetch(id).catch(() => null);
             if (!member) continue;
-            const aliases = [member.user.username, member.user.globalName, member.displayName, member.nickname];
-            if (aliases.some(a => a && wanted.has(a.toLowerCase()))) ids.push(id);
+            // Usernames only: they are unique, while display names and nicknames are
+            // chosen by the player and could be set to another winner's name.
+            if (wanted.has(member.user.username.toLowerCase())) ids.push(id);
         }
         return ids;
     };
@@ -140,13 +138,19 @@ export async function handleMinibossCommand(
     // Only this giveaway's host's fight ends it. If the host can't be looked up, fall back
     // to the old behaviour rather than never ending.
     const hostMember = await guild.members.fetch(String(hostId)).catch(() => null);
-    const hostAliases = [hostMember?.user.username, hostMember?.user.globalName, hostMember?.displayName, hostMember?.nickname];
+    // Username only, for the same reason as resolveWinnerIds.
     const isHostsFight = (msg: Message) => {
         const name = fightHost(msg.embeds?.[0]?.author?.name);
-        return !name || !hostMember || nameMatches(name, hostAliases);
+        return !name || !hostMember || name === hostMember.user.username.toLowerCase();
     };
 
     const restrictionCollector = minibossChannel.createMessageCollector({ time: 20 * 60 * 1000 });
+
+    // Safety net: when the 20 minutes run out, nobody keeps access, even if the fight's
+    // result was never matched. A no-op for anyone already revoked.
+    restrictionCollector.on("end", () => {
+        updateChannelAccess(finalWinners, false).catch(console.warn);
+    });
 
     restrictionCollector.on("collect", async (msg: Message) => {
         const isFromBot = msg.author.id === "555955826880413696";

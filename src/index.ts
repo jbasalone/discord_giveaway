@@ -4,9 +4,14 @@ import {
   Partials,
   Events,
   MessageFlags,
+  ChannelType,
+  TextChannel,
 } from 'discord.js';
 import dotenv from 'dotenv';
 import { connectDB } from './database';
+import { restoreAll } from './utils/minibossAccess';
+import { grantStore } from './models/MinibossGrant';
+import { channelAccess } from './events/handleMinibossCommnand';
 import { handleGiveawayEnd } from './events/giveawayEnd';
 import { getGuildPrefix } from './utils/getGuildPrefix';
 import { Giveaway } from './models/Giveaway';
@@ -79,6 +84,12 @@ async function startBot() {
 
     client.once(Events.ClientReady, async () => {
       console.log(`✅ Bot is online! Logged in as ${client.user?.tag}`);
+
+      // No miniboss giveaway survives a restart: put back every player it had let in.
+      await restoreAll(grantStore, async (channelId) => {
+        const ch = await client.channels.fetch(channelId).catch(() => null);
+        return ch && ch.type === ChannelType.GuildText ? channelAccess(ch as TextChannel) : null;
+      }).catch(err => console.error('❌ Restoring miniboss access failed:', err));
 
       setInterval(async () => {
 
