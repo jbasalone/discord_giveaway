@@ -112,4 +112,16 @@ describe('miniboss channel access', () => {
         expect(ch.overrides.get('u1')).toEqual({ ViewChannel: true, SendMessages: true });
         expect(store.rows.get('mb:u1')).toEqual({ channelId: 'mb', userId: 'u1', prev: null, holds: 1 });
     });
+
+    it('takes over a leftover row with a count of one, keeping its saved prior state', async () => {
+        const store = memoryStore(), ch = fakeChannel();
+        // Left by an earlier process: two holds, prior state HOST_ACCESS, the bot's allow on the channel.
+        await store.put({ channelId: 'mb', userId: 'old', prev: HOST_ACCESS, holds: 2 });
+        ch.overrides.set('old', { ViewChannel: true, SendMessages: true });
+        await grantAccess(store, 'mb', ch, 'old');
+        expect(store.rows.get('mb:old')).toEqual({ channelId: 'mb', userId: 'old', prev: HOST_ACCESS, holds: 1 });
+        await revokeAccess(store, 'mb', ch, 'old');
+        expect(ch.overrides.get('old')).toEqual(HOST_ACCESS);
+        expect(store.rows.has('mb:old')).toBe(false);
+    });
 });

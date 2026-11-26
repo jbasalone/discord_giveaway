@@ -46,12 +46,20 @@ function serial<T>(key: string, work: () => Promise<T>): Promise<T> {
 // could be undone by the restore of an older row for the same player.
 let restored: Promise<void> = Promise.resolve();
 
+// Rows this process has granted. A row not in here was left by an earlier process whose
+// giveaways are all gone (its restore failed), so its hold count means nothing now.
+const live = new Set<string>();
+
 export async function grantAccess(store: GrantStore, channelId: string, channel: ChannelAccess, userId: string) {
     await restored;
     return serial(`${channelId}:${userId}`, async () => {
+        const key = `${channelId}:${userId}`;
         const rec = await store.get(channelId, userId);
-        if (rec) await store.put({ ...rec, holds: rec.holds + 1 });
+        // A leftover row keeps its saved prior state (the override on the channel now is
+        // the bot's own allow) but starts counting again from this one giveaway.
+        if (rec) await store.put({ ...rec, holds: live.has(key) ? rec.holds + 1 : 1 });
         else await store.put({ channelId, userId, prev: channel.read(userId), holds: 1 });
+        live.add(key);
         await channel.allow(userId);
     });
 }
@@ -66,6 +74,7 @@ export async function revokeAccess(store: GrantStore, channelId: string, channel
         // restore is retried on the next start-up instead of being forgotten.
         await putBack(channel, rec);
         await store.remove(channelId, userId);
+        live.delete(`${channelId}:${userId}`);
     });
 }
 
